@@ -1,0 +1,7 @@
+/target/
+/frontend/node_modules/
+/frontend/dist/
+*.pyc
+__pycache__/
+*.db-journal
+*.pcap
