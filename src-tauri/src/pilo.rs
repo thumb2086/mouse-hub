@@ -46,12 +46,21 @@ pub fn read() -> MouseStatus {
         Err(_) => return MouseStatus::offline("派洛茲電競滑鼠", VID, PID),
     };
 
+    // DPI：Feature 0x07 byte9 = 真實硬體 stage 暫存器。
+    // 實測對照：0x02→1200、0x06→7200（非 0/2/4/6 連續映射）。
     let mut dpi = None;
     let mut buf = [0u8; 32];
     buf[0] = 0x07; // report id
     if let Ok(n) = dev.get_feature_report(&mut buf) {
         if n >= 10 {
-            dpi = Some(stage_to_dpi(buf[9]));
+            let stage = buf[9];
+            dpi = match stage {
+                0x02 => Some(1200),
+                0x04 => Some(2400),
+                0x06 => Some(7200),
+                0x08 => Some(3600),
+                _ => None,
+            };
         }
     }
 
@@ -68,6 +77,7 @@ pub fn read() -> MouseStatus {
         updated_at: chrono::Local::now().to_rfc3339(),
         remaining_hours: None,
         wireless: false,
+        connection_mode: "wired".to_string(),
         device_type: "mouse".to_string(),
     }
 }

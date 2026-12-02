@@ -24,6 +24,10 @@ pub struct ReadRule {
     pub multiplier: Option<u16>,
     pub value_byte: Option<usize>,
     pub map: Option<HashMap<String, u16>>,
+    /// sqlite_json 專用：DB 路徑、SQL 查詢、JSON pointer。
+    pub db_path: Option<String>,
+    pub sql_query: Option<String>,
+    pub json_path: Option<String>,
 }
 
 /// 插件宣告檔。
@@ -31,13 +35,69 @@ pub struct ReadRule {
 pub struct PluginManifest {
     pub name: String,
     pub version: String,
-    pub author: Option<String>,
-    pub description: Option<String>,
+    /// 作者（必要，缺少則拒收）。
+    pub author: String,
+    /// 說明（必要，缺少則拒收）。
+    pub description: String,
     pub vid: u16,
     pub pid: u16,
     pub device_type: String,
     pub wireless: Option<bool>,
     pub read: HashMap<String, ReadRule>,
+}
+
+/// 插件驗證結果。
+pub struct ValidationResult {
+    pub ok: bool,
+    pub errors: Vec<String>,
+}
+
+impl PluginManifest {
+    /// 驗證插件規格（格式、必要欄位、讀取規則白名單）。
+    pub fn validate(&self) -> ValidationResult {
+        let mut errors = Vec::new();
+        if self.name.trim().is_empty() {
+            errors.push("缺少 name".into());
+        }
+        if self.version.trim().is_empty() {
+            errors.push("缺少 version".into());
+        }
+        if self.author.trim().is_empty() {
+            errors.push("缺少 author（作者）".into());
+        }
+        if self.description.trim().is_empty() {
+            errors.push("缺少 description（說明）".into());
+        }
+        if self.vid == 0 || self.pid == 0 {
+            errors.push("vid/pid 不可為 0".into());
+        }
+        if !matches!(self.device_type.as_str(), "mouse" | "keyboard" | "headset" | "other") {
+            errors.push(format!("device_type 不合法: {}", self.device_type));
+        }
+        if self.read.is_empty() {
+            errors.push("缺少 read 讀取規則".into());
+        }
+        // 讀取規則白名單驗證（防惡意/防規格錯）
+        for (key, rule) in &self.read {
+            if !matches!(key.as_str(), "battery" | "dpi" | "poll_rate") {
+                errors.push(format!("不支援的讀取項目: {}", key));
+            }
+            if !matches!(rule.method.as_str(), "output_report" | "feature_report" | "sqlite_json") {
+                errors.push(format!("{}: method 不合法: {}", key, rule.method));
+            }
+            // output_report 必須有 opcode；feature_report 必須有 report_id；sqlite_json 必須有 db_path/sql_query/json_path
+            if rule.method == "output_report" && rule.opcode.is_none() {
+                errors.push(format!("{}: output_report 缺少 opcode", key));
+            }
+            if rule.method == "feature_report" && rule.report_id.is_none() {
+                errors.push(format!("{}: feature_report 缺少 report_id", key));
+            }
+            if rule.method == "sqlite_json" && (rule.db_path.is_none() || rule.sql_query.is_none()) {
+                errors.push(format!("{}: sqlite_json 缺少 db_path/sql_query", key));
+            }
+        }
+        ValidationResult { ok: errors.is_empty(), errors }
+    }
 }
 
 /// 市集索引。
@@ -81,7 +141,10 @@ impl PluginRegistry {
                     }
                     if let Ok(content) = std::fs::read_to_string(&path) {
                         if let Ok(manifest) = serde_json::from_str::<PluginManifest>(&content) {
-                            plugins.push((manifest, path));
+                            // 驗證規格，不合格跳過（防格式錯/缺說明/惡意規則）
+                            if manifest.validate().ok {
+                                plugins.push((manifest, path));
+                            }
                         }
                     }
                 }
@@ -98,9 +161,13 @@ impl PluginRegistry {
             .map_err(|e| format!("download failed: {}", e))?
             .into_string()
             .map_err(|e| format!("read failed: {}", e))?;
-        // 驗證 JSON 格式
-        let _: PluginManifest = serde_json::from_str(&content)
+        // 驗證 JSON 格式 + 規格（防惡意/防格式錯/缺說明）
+        let manifest: PluginManifest = serde_json::from_str(&content)
             .map_err(|e| format!("invalid plugin format: {}", e))?;
+        let v = manifest.validate();
+        if !v.ok {
+            return Err(format!("plugin validation failed: {}", v.errors.join("; ")));
+        }
         let dest = plugins_dir.join(&entry.file);
         std::fs::write(&dest, content)
             .map_err(|e| format!("write failed: {}", e))?;

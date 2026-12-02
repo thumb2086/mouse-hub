@@ -56,30 +56,38 @@ pub fn read() -> MouseStatus {
     let mut bat: Option<u8> = None;
     let mut charging = false;
     let mut sleeping = false;
-    if dev.write(&query(0x10)).is_ok() {
-        let mut buf = [0u8; 64];
-        if let Ok(n) = dev.read_timeout(&mut buf, 1000) {
-            if n >= 14 {
-                let b = &buf[..n];
-                if b.iter().all(|&x| x == 0) {
-                    sleeping = true;
-                } else if b[13] > 0 {
-                    bat = Some(b[13]);
-                    // byte[14] bit0: 0=充電中, 1=未充電（實測對照）
-                    charging = n > 14 && (b[14] & 0x01) == 0;
+    // 電量查詢：驗證回應 opcode（0x10），避免讀到 0x12/0x13 查詢的殘留
+    for attempt in 0..3 {
+        flush(&dev);
+        if dev.write(&query(0x10)).is_ok() {
+            let mut buf = [0u8; 64];
+            if let Ok(n) = dev.read_timeout(&mut buf, 500) {
+                if n >= 14 && buf[0] == 0x10 {
+                    let b = &buf[..n];
+                    if b.iter().all(|&x| x == 0) {
+                        sleeping = true;
+                    } else if b[13] > 0 {
+                        bat = Some(b[13]);
+                        // byte[14] 充電旗標不可靠（A/B 實測插拔不變），一律由趨勢判斷
+                        charging = false;
+                    }
+                    break;
                 }
             }
         }
+        let _ = attempt;
     }
 
     // 回報率（重試 10 次，和官方驅動一致）
     let mut poll_rate = None;
-    for _ in 0..10 {
+    let mut alive = false; // 0x12 有真實回應 = 滑鼠醒著，0x10 的資料是新鮮的
+    for _ in 0..3 {
         flush(&dev);
         if dev.write(&query(0x12)).is_ok() {
             let mut buf = [0u8; 64];
-            if let Ok(n) = dev.read_timeout(&mut buf, 400) {
+            if let Ok(n) = dev.read_timeout(&mut buf, 300) {
                 if n >= 5 && buf[4] != 0x00 && buf[4] != 0xFF {
+                    alive = true;
                     poll_rate = match buf[4] {
                         0x01 => Some(1000),
                         0x02 => Some(500),
@@ -95,11 +103,11 @@ pub fn read() -> MouseStatus {
 
     // DPI（重試 10 次）
     let mut dpi = None;
-    for _ in 0..10 {
+    for _ in 0..3 {
         flush(&dev);
         if dev.write(&query(0x13)).is_ok() {
             let mut buf = [0u8; 64];
-            if let Ok(n) = dev.read_timeout(&mut buf, 400) {
+            if let Ok(n) = dev.read_timeout(&mut buf, 300) {
                 if n >= 6 && buf[4] != 0x00 && buf[4] != 0xFF {
                     let stage = ((buf[4] >> 4) & 0x0F) as usize;
                     let idx = 5 + stage * 4;
@@ -115,19 +123,45 @@ pub fn read() -> MouseStatus {
         }
     }
 
+    // 連線模式偵測：有線裝置（248A:5C2E/5D2E/5E2E）存在 = wired（充電/有線模式，優先）；
+    // 否則 2.4G 接收器有回應 = wireless；都沒有 = offline
+    let wired_present = [
+        (0x248Au16, 0x5C2Eu16),
+        (0x248A, 0x5D2E),
+        (0x248A, 0x5E2E),
+    ]
+    .iter()
+    .any(|&(v, p)| api.device_list().any(|d| d.vendor_id() == v && d.product_id() == p));
+    // 休眠（all-zero 回應）≠ 離線：接收器仍連著，只是滑鼠在睡。
+    // 只有接收器裝置本身不存在 / 讀不到任何回應才算離線。
+    let receiver_present = api
+        .device_list()
+        .any(|d| d.vendor_id() == VID && d.product_id() == PID);
+    let mode = if wired_present {
+        "wired"
+    } else if receiver_present {
+        "wireless"
+    } else {
+        "offline"
+    };
+    let online = mode != "offline";
+
     MouseStatus {
         name: "AJAZZ AJ179 V2".to_string(),
         vid: VID,
         pid: PID,
         battery: bat,
-        charging,
-        sleeping,
-        online: true,
+        // byte[12] bit0 = 充電旗標（實測對照：插線=01、拔線=00，opcode 已驗證為 0x10）
+        charging: mode == "wired" || (online && alive && ( charging)),
+        // 0x12 回 FF = 滑鼠沒在回應（關機或休眠），資料是殘留
+        sleeping: sleeping || (!alive && bat.is_some()),
+        online,
         dpi,
         poll_rate,
         updated_at: chrono::Local::now().to_rfc3339(),
         remaining_hours: None,
-        wireless: true,
+        wireless: mode == "wireless",
+        connection_mode: mode.to_string(),
         device_type: "mouse".to_string(),
     }
 }

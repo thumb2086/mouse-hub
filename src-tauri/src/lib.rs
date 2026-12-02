@@ -2,11 +2,12 @@
 
 mod aj179;
 mod battery;
+mod device_engine;
 mod g502;
 mod k75;
 mod mouse;
 mod pilo;
-mod plugin;
+pub mod plugin;
 mod tray;
 
 use battery::BatteryTracker;
@@ -22,15 +23,22 @@ struct AppState {
     tracker: BatteryTracker,
     /// 手動覆蓋值 (vid, pid) -> (dpi, poll_rate)
     overrides: Mutex<std::collections::HashMap<(u16, u16), (Option<u16>, Option<u16>)>>,
+    poll_interval: Mutex<u64>,
 }
 
 fn read_all(state: &AppState) -> Vec<MouseStatus> {
-    let mut statuses = vec![aj179::read(), pilo::read(), g502::read(), k75::read()];
+    // 純插件驅動：只讀 plugins/ 目錄的宣告式插件，無內建裝置
+    let mut statuses: Vec<MouseStatus> = Vec::new();
+    let plugins_dir = get_plugins_dir();
+    let registry = plugin::PluginRegistry::load(&plugins_dir);
+    for (manifest, _path) in &registry.plugins {
+        statuses.push(device_engine::read_device(manifest));
+    }
     // 保留上次有效值（休眠時讀到 None 不覆蓋）
     if let Ok(prev) = state.statuses.lock() {
         for s in statuses.iter_mut() {
             if let Some(old) = prev.iter().find(|p| p.vid == s.vid && p.pid == s.pid) {
-                if s.battery.is_none() && old.battery.is_some() {
+                if s.battery.is_none() && old.battery.is_some() && s.sleeping {
                     s.battery = old.battery;
                     s.charging = old.charging;
                 }
@@ -65,7 +73,12 @@ fn read_all(state: &AppState) -> Vec<MouseStatus> {
     }
     for s in statuses.iter_mut() {
         if s.wireless {
-            s.remaining_hours = state.tracker.update(s.vid, s.pid, s.battery, s.charging);
+            let (est, trend) = state.tracker.update(s.vid, s.pid, s.battery);
+            s.remaining_hours = est;
+            // 趨勢推斷充電狀態（韌體 0x10 查詢不回報充電旗標）
+            if let Some(t) = trend {
+                s.charging = t;
+            }
         }
     }
     statuses
@@ -81,12 +94,20 @@ fn get_status(state: tauri::State<'_, AppState>) -> Vec<MouseStatus> {
 }
 
 #[tauri::command]
-fn refresh_now(state: tauri::State<'_, AppState>) -> Vec<MouseStatus> {
-    let statuses = read_all(&state);
-    if let Ok(mut guard) = state.statuses.lock() {
-        *guard = statuses.clone();
-    }
-    statuses
+fn refresh_now(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Vec<MouseStatus> {
+    // 先回傳目前快取值（不阻塞 UI），背景重讀後再推事件
+    let cached = state.statuses.lock().map(|g| g.clone()).unwrap_or_default();
+    let app2 = app.clone();
+    std::thread::spawn(move || {
+        if let Some(state) = app2.try_state::<AppState>() {
+            let statuses = read_all(&state);
+            if let Ok(mut guard) = state.statuses.lock() {
+                *guard = statuses.clone();
+            }
+            let _ = app2.emit("status-update", &statuses);
+        }
+    });
+    cached
 }
 
 #[tauri::command]
@@ -94,11 +115,49 @@ fn get_config(state: tauri::State<'_, AppState>) -> AppConfig {
     state.config.lock().map(|g| g.clone()).unwrap_or_default()
 }
 
+/// 設定檔路徑（%LOCALAPPDATA%\MouseHub\settings.json）。
+fn settings_path() -> std::path::PathBuf {
+    let base = std::env::var("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("."));
+    base.join("MouseHub").join("settings.json")
+}
+
+/// 持久化設定（config + 輪詢間隔）。
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct PersistedSettings {
+    #[serde(default)]
+    config: AppConfig,
+    #[serde(default = "default_poll")]
+    poll_interval: u64,
+}
+fn default_poll() -> u64 { 5 }
+
+fn save_settings(state: &AppState) {
+    let path = settings_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let data = PersistedSettings {
+        config: state.config.lock().map(|g| g.clone()).unwrap_or_default(),
+        poll_interval: state.poll_interval.lock().map(|g| *g).unwrap_or(5),
+    };
+    let _ = std::fs::write(&path, serde_json::to_string(&data).unwrap_or_default());
+}
+
+fn load_settings() -> PersistedSettings {
+    std::fs::read_to_string(settings_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
 #[tauri::command]
 fn set_config(state: tauri::State<'_, AppState>, config: AppConfig) {
     if let Ok(mut guard) = state.config.lock() {
         *guard = config;
     }
+    save_settings(&state);
 }
 
 /// Tauri command：列出已安裝插件。
@@ -109,8 +168,8 @@ fn list_plugins() -> Vec<plugin::MarketplaceEntry> {
     reg.plugins.iter().map(|(m, _)| plugin::MarketplaceEntry {
         name: m.name.clone(),
         version: m.version.clone(),
-        author: m.author.clone(),
-        description: m.description.clone(),
+        author: Some(m.author.clone()),
+        description: Some(m.description.clone()),
         vid: m.vid,
         pid: m.pid,
         device_type: m.device_type.clone(),
@@ -130,10 +189,72 @@ fn install_plugin(entry: plugin::MarketplaceEntry) -> Result<(), String> {
 
 fn get_plugins_dir() -> std::path::PathBuf {
     let exe = std::env::current_exe().unwrap_or_default();
-    exe.parent().unwrap_or(&exe).join("plugins")
+    let exe_dir = exe.parent().unwrap_or(&exe);
+    // 1. exe 旁的 plugins/
+    let local = exe_dir.join("plugins");
+    if local.exists() {
+        return local;
+    }
+    // 2. 專案根目錄 plugins/（開發模式）
+    let dev = std::path::PathBuf::from("C:\\Users\\CPXru\\Desktop\\thumb\\01_Active\\mouse-hub\\plugins");
+    if dev.exists() {
+        return dev;
+    }
+    local
 }
 
-/// Tauri command：手動覆蓋 DPI/回報率。
+/// 開機自動啟動：寫入/移除 HKCU Run 登錄值。
+const AUTOSTART_REG_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const AUTOSTART_REG_NAME: &str = "MouseHub";
+
+fn exe_path() -> String {
+    std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn is_autostart_enabled() -> bool {
+    use winreg::RegKey;
+    use winreg::enums::*;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    hkcu.open_subkey(AUTOSTART_REG_KEY)
+        .and_then(|k| k.get_value::<String, _>(AUTOSTART_REG_NAME))
+        .map(|v| v == exe_path())
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+fn set_autostart(enable: bool) -> Result<(), String> {
+    use winreg::RegKey;
+    use winreg::enums::*;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key = hkcu
+        .open_subkey_with_flags(AUTOSTART_REG_KEY, KEY_SET_VALUE)
+        .map_err(|e| format!("開啟登錄檔失敗: {}", e))?;
+    if enable {
+        key.set_value(AUTOSTART_REG_NAME, &exe_path())
+            .map_err(|e| format!("寫入失敗: {}", e))
+    } else {
+        key.delete_value(AUTOSTART_REG_NAME)
+            .map_err(|e| format!("刪除失敗: {}", e))
+    }
+}
+
+/// Tauri command：設定輪詢間隔（秒）。
+#[tauri::command]
+fn set_poll_interval(state: tauri::State<'_, AppState>, seconds: u64) {
+    if let Ok(mut guard) = state.poll_interval.lock() {
+        *guard = seconds.clamp(1, 300);
+    }
+    save_settings(&state);
+}
+
+/// Tauri command：取得輪詢間隔（秒）。
+#[tauri::command]
+fn get_poll_interval(state: tauri::State<'_, AppState>) -> u64 {
+    state.poll_interval.lock().map(|g| *g).unwrap_or(5)
+}
 #[tauri::command]
 fn set_override(state: tauri::State<'_, AppState>, vid: u16, pid: u16, dpi: Option<u16>, poll_rate: Option<u16>) {
     if let Ok(mut ov) = state.overrides.lock() {
@@ -170,7 +291,11 @@ fn spawn_poller(app: tauri::AppHandle) {
                 }
             }
             let _ = app.emit("status-update", &statuses);
-            std::thread::sleep(std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_secs(
+                app.try_state::<AppState>()
+                    .and_then(|s| s.poll_interval.lock().ok().map(|g| *g))
+                    .unwrap_or(5)
+            ));
         }
     });
 }
@@ -184,8 +309,35 @@ pub fn run() {
             config: Mutex::new(AppConfig::default()),
             tracker: BatteryTracker::new(),
             overrides: Mutex::new(std::collections::HashMap::new()),
+            poll_interval: Mutex::new(5),
         })
         .setup(|app| {
+            // 載入持久化設定
+            if let Some(state) = app.try_state::<AppState>() {
+                let loaded = load_settings();
+                if let Ok(mut g) = state.config.lock() { *g = loaded.config; }
+                if let Ok(mut g) = state.poll_interval.lock() { *g = loaded.poll_interval.clamp(1, 300); }
+            }
+            // 攔截視窗關閉 → 隱藏到系統匣
+            if let Some(win) = app.get_webview_window("main") {
+                // 設定視窗圖示
+                let icon_bytes = include_bytes!("../icons/32x32.png");
+                let icon_img = image::load_from_memory(icon_bytes).ok();
+                if let Some(img) = icon_img {
+                    let w = img.width();
+                    let h = img.height();
+                    let rgba = img.to_rgba8();
+                    let tauri_img = tauri::image::Image::new_owned(rgba.into_raw(), w, h);
+                    let _ = win.set_icon(tauri_img);
+                }
+                let win_clone = win.clone();
+                win.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let _ = win_clone.hide();
+                    }
+                });
+            }
             let statuses = if let Some(state) = app.try_state::<AppState>() {
                 let s = read_all(&state);
                 if let Ok(mut guard) = state.statuses.lock() {
@@ -198,6 +350,13 @@ pub fn run() {
 
             // 為每隻滑鼠建立獨立系統匣圖示
             for (i, s) in statuses.iter().enumerate() {
+                let show = app.try_state::<AppState>()
+                    .and_then(|st| st.config.lock().ok().map(|g| g.clone()))
+                    .map(|cfg| cfg.displays.iter().find(|d| d.vid == s.vid && d.pid == s.pid).map(|d| d.show_tray).unwrap_or(true))
+                    .unwrap_or(true);
+                if !show {
+                    continue;
+                }
                 let tray_id = format!("mouse-{}", i);
                 let img = tray::to_image(s);
                 let tip = tray::build_tooltip(s);
@@ -252,7 +411,7 @@ pub fn run() {
             spawn_poller(app.handle().clone());
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![get_status, refresh_now, get_config, set_config, get_battery_history, set_override, list_plugins, install_plugin])
+        .invoke_handler(tauri::generate_handler![get_status, refresh_now, get_config, set_config, get_battery_history, set_override, list_plugins, install_plugin, set_poll_interval, get_poll_interval, is_autostart_enabled, set_autostart])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

@@ -1,18 +1,54 @@
 {
   "version": 1,
-  "updated": "2026-11-26",
+  "updated": "2026-12-02",
   "plugins": [
     {
-      "name": "Example Wireless Mouse",
+      "name": "AJAZZ AJ179 V2",
       "version": "1.0.0",
       "author": "mouse-hub",
-      "description": "Example plugin for wireless mouse with battery",
-      "vid": 4660,
-      "pid": 22575,
+      "description": "2.4G 無線滑鼠，電量/充電/DPI/回報率",
+      "vid": 9370,
+      "pid": 23599,
       "device_type": "mouse",
       "wireless": true,
-      "file": "example-mouse.json",
-      "tags": ["wireless", "battery", "example"]
+      "file": "aj179.json",
+      "tags": ["wireless", "battery"]
+    },
+    {
+      "name": "派洛茲電競滑鼠",
+      "version": "1.0.0",
+      "author": "mouse-hub",
+      "description": "有線電競滑鼠 1200-7200 DPI",
+      "vid": 12538,
+      "pid": 5889,
+      "device_type": "mouse",
+      "wireless": false,
+      "file": "pilo.json",
+      "tags": ["wired"]
+    },
+    {
+      "name": "Logitech G502 HERO",
+      "version": "1.0.0",
+      "author": "mouse-hub",
+      "description": "有線電競滑鼠",
+      "vid": 1133,
+      "pid": 49291,
+      "device_type": "mouse",
+      "wireless": false,
+      "file": "g502.json",
+      "tags": ["wired", "logitech"]
+    },
+    {
+      "name": "K75 Mechanical",
+      "version": "1.0.0",
+      "author": "mouse-hub",
+      "description": "機械鍵盤 2.4G",
+      "vid": 13652,
+      "pid": 64137,
+      "device_type": "keyboard",
+      "wireless": true,
+      "file": "k75.json",
+      "tags": ["keyboard", "wireless"]
     }
   ]
 }

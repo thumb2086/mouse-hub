@@ -29,6 +29,8 @@ pub struct MouseStatus {
     pub remaining_hours: Option<f64>,
     /// 是否無線（有電量）。
     pub wireless: bool,
+    /// 連線模式：wired（有線）/ wireless（2.4G 無線）/ bluetooth（藍牙）/ unknown。
+    pub connection_mode: String,
     /// 裝置類型：mouse / keyboard / headset / other。
     pub device_type: String,
 }
@@ -49,6 +51,7 @@ impl MouseStatus {
             updated_at: chrono::Local::now().to_rfc3339(),
             remaining_hours: None,
             wireless: false,
+            connection_mode: "unknown".to_string(),
             device_type: "mouse".to_string(),
         }
     }
@@ -65,6 +68,8 @@ pub struct DisplayConfig {
     pub show_poll_rate: bool,
     pub show_sleeping: bool,
     pub show_remaining: bool,
+    /// 是否在系統匣顯示圖示（預設 true）。
+    pub show_tray: bool,
 }
 
 impl Default for DisplayConfig {
@@ -78,6 +83,7 @@ impl Default for DisplayConfig {
             show_poll_rate: true,
             show_sleeping: true,
             show_remaining: true,
+            show_tray: true,
         }
     }
 }

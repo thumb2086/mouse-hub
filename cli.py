@@ -14,8 +14,17 @@ def read_aj179():
                 except: break
             dev.write(bytes([0x00, 0x10] + [0]*31))
             r = dev.read(64, 1000)
-            bat = r[13] if r and len(r) > 13 else None
-            chg = (r[14] & 1) == 0 if r and len(r) > 14 else False
+            # 驗證 opcode，殘留重試
+            for _ in range(5):
+                if r and r[0] == 0x10:
+                    break
+                for _ in range(30):
+                    rr = dev.read(64, 10)
+                    if not rr: break
+                dev.write(bytes([0x00, 0x10] + [0]*31))
+                r = dev.read(64, 1000)
+            bat = r[13] if r and len(r) > 13 and r[0] == 0x10 else None
+            chg = (r[14] & 1) == 0 if r and len(r) > 14 and r[0] == 0x10 else False
             dev.close()
             # DB
             db = os.path.join(os.environ["LOCALAPPDATA"], "AJAZZ Driver (X) Files", "db", "mouse_aj179 v2_data.db")

@@ -8,11 +8,13 @@ interface MouseStatus {
   battery: number | null; charging: boolean; sleeping: boolean; online: boolean;
   dpi: number | null; poll_rate: number | null; updated_at: string;
   remaining_hours: number | null; wireless: boolean; device_type: string;
+  connection_mode: string;
 }
 interface DisplayConfig {
   vid: number; pid: number;
   show_battery: boolean; show_charging: boolean; show_dpi: boolean;
   show_poll_rate: boolean; show_sleeping: boolean; show_remaining: boolean;
+  show_tray: boolean;
 }
 interface AppConfig { displays: DisplayConfig[]; }
 interface BatterySample { battery: number; timestamp: string; }
@@ -25,7 +27,7 @@ interface PluginEntry {
 const hex = (n: number) => "0x" + n.toString(16).toUpperCase().padStart(4, "0");
 const DEFAULT_CFG = (vid: number, pid: number): DisplayConfig => ({
   vid, pid, show_battery: true, show_charging: true, show_dpi: true,
-  show_poll_rate: true, show_sleeping: true, show_remaining: true,
+  show_poll_rate: true, show_sleeping: true, show_remaining: true, show_tray: true,
 });
 
 function DeviceIcon({ online, charging, sleeping, deviceType }: { online: boolean; charging: boolean; sleeping: boolean; deviceType?: string }) {
@@ -57,7 +59,15 @@ function BatteryChart({ samples }: { samples: BatterySample[] }) {
 function MouseCard({ m, cfg, onToggle, history }: { m: MouseStatus; cfg: DisplayConfig; onToggle: (k: keyof DisplayConfig) => void; history: BatterySample[] }) {
   const isKeyboard = m.device_type === "keyboard";
   const batColor = !m.online ? "#555" : m.charging ? "#3c8" : m.battery !== null && m.battery < 20 ? "#e44" : "#eee";
-  const status = !m.online ? "離線" : cfg.show_sleeping && m.sleeping ? "💤 休眠" : cfg.show_charging && m.charging ? "⚡ 充電中" : m.wireless ? "使用中" : "有線";
+  const modeLabel = m.connection_mode === "wired" ? "有線" : m.connection_mode === "bluetooth" ? "藍牙" : m.connection_mode === "wireless" ? "無線 2.4G" : "";
+  // 充電狀態只信任後端 m.charging（有線滑鼠/鍵盤 = false，不會誤報充電）
+  const status = !m.online
+    ? "離線"
+    : cfg.show_sleeping && m.sleeping
+    ? "💤 休眠"
+    : cfg.show_charging && m.charging
+    ? `⚡ 充電中${modeLabel ? `（${modeLabel}）` : ""}`
+    : [modeLabel, m.online ? "使用中" : ""].filter(Boolean).join(" · ") || "使用中";
   const toggles: { key: keyof DisplayConfig; label: string }[] = [
     ...(m.wireless ? [{ key: "show_battery" as const, label: "電量" }] : []),
     { key: "show_charging", label: "狀態" },
@@ -65,6 +75,7 @@ function MouseCard({ m, cfg, onToggle, history }: { m: MouseStatus; cfg: Display
     ...(!isKeyboard ? [{ key: "show_poll_rate" as const, label: "回報率" }] : []),
     ...(m.wireless ? [{ key: "show_sleeping" as const, label: "休眠" }] : []),
     ...(m.wireless ? [{ key: "show_remaining" as const, label: "續航" }] : []),
+    { key: "show_tray", label: "系統匣" },
   ];
   const rows: { label: string; value: string; show: boolean }[] = [
     { label: "電量", value: m.battery !== null ? `${m.battery}%` : "--", show: cfg.show_battery && m.wireless },
@@ -95,14 +106,18 @@ function App() {
   const [plugins, setPlugins] = useState<PluginEntry[]>([]);
   const [marketplace, setMarketplace] = useState<PluginEntry[]>([]);
   const [pluginMsg, setPluginMsg] = useState("");
+  const [mpLoaded, setMpLoaded] = useState(false);
 
   useEffect(() => {
     invoke<MouseStatus[]>("get_status").then(setMice).catch(console.error);
     invoke<AppConfig>("get_config").then(setConfig).catch(console.error);
-    invoke<PluginEntry[]>("list_plugins").then(setPlugins).catch(() => {});
-    // 市集：從 GitHub 拉
-    fetch("https://raw.githubusercontent.com/thumb2086/mouse-hub-plugins/main/marketplace.json")
-      .then(r => r.json()).then(d => setMarketplace(d.plugins || [])).catch(() => {});
+    invoke<PluginEntry[]>("list_plugins").then(setPlugins).catch(console.error);
+    // 市集：從 GitHub 拉，fallback 用本地清單
+    const fallback: typeof marketplace = [];
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 5000);
+    fetch("https://raw.githubusercontent.com/thumb2086/mouse-hub-plugins/master/marketplace.json", { signal: ctrl.signal })
+      .then(r => r.json()).then(d => setMarketplace(d.plugins?.length ? d.plugins : fallback)).catch(() => setMarketplace(fallback)).finally(() => { clearTimeout(timer); setMpLoaded(true); });
     const un = listen<MouseStatus[]>("status-update", (e) => {
       setMice(e.payload); setLastRefresh(new Date());
       e.payload.forEach(m => { if (m.wireless) invoke<BatterySample[]>("get_battery_history", { vid: m.vid, pid: m.pid }).then(h => setHistories(p => ({ ...p, [`${m.vid}:${m.pid}`]: h }))).catch(() => {}); });
@@ -146,11 +161,17 @@ function App() {
       {plugins.length === 0 ? <div className="empty">無已安裝插件</div> : plugins.map(p => <div key={p.name} className="plugin-item"><span>{p.name} v{p.version}</span><span className="plugin-meta">{p.device_type} {hex(p.vid)}:{hex(p.pid)}</span></div>)}
       <h2>市集</h2>
       {pluginMsg && <div className="plugin-msg">{pluginMsg}</div>}
-      {marketplace.length === 0 ? <div className="empty">市集載入中…</div> : marketplace.map(p => <div key={p.name} className="plugin-item"><div><span>{p.name} v{p.version}</span><span className="plugin-meta">{p.description}</span></div><button className="install-btn" onClick={() => handleInstall(p)}>安裝</button></div>)}
+      {marketplace.length === 0 ? <div className="empty">{mpLoaded ? "暫無社群插件（市集未連線或無資料）" : "市集載入中…"}</div> : marketplace.map(p => <div key={p.name} className="plugin-item"><div><span>{p.name} v{p.version}</span><span className="plugin-meta">{p.description}</span></div><button className="install-btn" onClick={() => handleInstall(p)}>安裝</button></div>)}
     </div>}
     {tab === "settings" && <div className="panel">
       <h2>設定</h2>
-      <div className="setting-row"><span>輪詢間隔</span><span>5 秒</span></div>
+      <div className="setting-row">
+        <span>輪詢間隔（秒）</span>
+        <input type="number" min="1" max="300" defaultValue={5}
+          onChange={(e) => invoke("set_poll_interval", { seconds: parseInt(e.target.value) || 5 }).catch(console.error)}
+          style={{ width: 60, background: "#333", color: "#eee", border: "1px solid #555", borderRadius: 4, padding: 4 }}
+        />
+      </div>
       <div className="setting-row"><span>版本</span><span>0.1.0</span></div>
       <div className="setting-row"><span>GitHub</span><a href="https://github.com/thumb2086/mouse-hub" target="_blank">thumb2086/mouse-hub</a></div>
     </div>}

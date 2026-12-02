@@ -92,6 +92,7 @@ pub fn read() -> MouseStatus {
         updated_at: chrono::Local::now().to_rfc3339(),
         remaining_hours: None,
         wireless: false,
+        connection_mode: "wired".to_string(),
         device_type: "mouse".to_string(),
     }
 }
